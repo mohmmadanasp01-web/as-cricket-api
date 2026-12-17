@@ -1,11 +1,13 @@
 
 import os
 import re
+import time
 import requests
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from fastapi import FastAPI, HTTPException, Query
 
-app = FastAPI(title="AS Cricket API 3.1")
+app = FastAPI(title="AS Cricket API 3.2")
 
 API_KEY = os.getenv("SPORTSSTATS_KEY")
 BASE = "https://api.sportstatsapi.com/api/v1/cricket"
@@ -29,10 +31,42 @@ TEAMS = [
     "Zimbabwe"
 ]
 
+# ---------------- CACHE ----------------
+
+CACHE = {}
+CACHE_LOCK = Lock()
+
+def cache_get(key, allow_expired=False):
+    with CACHE_LOCK:
+        item = CACHE.get(key)
+
+        if not item:
+            return None
+
+        if not allow_expired and time.time() > item["expires"]:
+            return None
+
+        return item["data"]
+
+
+def cache_set(key, data, ttl):
+    with CACHE_LOCK:
+        CACHE[key] = {
+            "data": data,
+            "expires": time.time() + ttl
+        }
+
+
+def make_cache_key(endpoint, params):
+    return (
+        endpoint,
+        tuple(sorted((params or {}).items()))
+    )
+
 
 # ---------------- API REQUEST ----------------
 
-def api_get(endpoint, params=None):
+def api_get(endpoint, params=None, cache_ttl=60):
 
     if not API_KEY:
         raise HTTPException(
@@ -40,22 +74,84 @@ def api_get(endpoint, params=None):
             detail="SPORTSSTATS_KEY missing"
         )
 
-    try:
-        response = requests.get(
-            f"{BASE}/{endpoint}",
-            headers=HEADERS,
-            params=params,
-            timeout=25
-        )
+    key = make_cache_key(endpoint, params)
 
-        response.raise_for_status()
-        return response.json()
+    cached = cache_get(key)
 
-    except requests.RequestException as error:
-        raise HTTPException(
-            status_code=502,
-            detail=str(error)
-        )
+    if cached is not None:
+        return cached
+
+    stale = cache_get(key, allow_expired=True)
+
+    last_error = None
+
+    for attempt in range(3):
+
+        try:
+            response = requests.get(
+                f"{BASE}/{endpoint}",
+                headers=HEADERS,
+                params=params,
+                timeout=25
+            )
+
+            if response.status_code == 429:
+
+                if stale is not None:
+                    return stale
+
+                if attempt < 2:
+                    retry_after = response.headers.get(
+                        "Retry-After"
+                    )
+
+                    try:
+                        delay = min(
+                            max(float(retry_after), 1),
+                            10
+                        ) if retry_after else 2 ** (attempt + 1)
+                    except (ValueError, TypeError):
+                        delay = 2 ** (attempt + 1)
+
+                    time.sleep(delay)
+                    continue
+
+                raise HTTPException(
+                    status_code=429,
+                    detail="SportstatsAPI rate limit reached. Please wait before trying again."
+                )
+
+            response.raise_for_status()
+
+            data = response.json()
+
+            if not isinstance(data, dict):
+                raise HTTPException(
+                    status_code=502,
+                    detail="Invalid API response"
+                )
+
+            cache_set(key, data, cache_ttl)
+
+            return data
+
+        except HTTPException:
+            raise
+
+        except requests.RequestException as error:
+
+            last_error = error
+
+            if stale is not None:
+                return stale
+
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+
+    raise HTTPException(
+        status_code=502,
+        detail=f"SportstatsAPI connection failed: {last_error}"
+    )
 
 
 # ---------------- NORMALIZE ----------------
@@ -186,7 +282,7 @@ def home():
 
     return {
         "app": "AS Cricket",
-        "version": "3.1",
+        "version": "3.2",
         "status": "Online",
         "category": "Men's Cricket"
     }
@@ -201,12 +297,16 @@ def get_team_id(team_name):
         {
             "q": team_name,
             "limit": 100
-        }
+        },
+        cache_ttl=86400
     )
 
     teams = result.get("data", [])
 
     for team in teams:
+
+        if not isinstance(team, dict):
+            continue
 
         name = normalize(team.get("name", ""))
 
@@ -256,7 +356,8 @@ def get_team_matches(
 
     result = api_get(
         "matches",
-        params
+        params,
+        cache_ttl=180
     )
 
     matches = result.get("data", [])
@@ -279,7 +380,10 @@ def live_matches(
     team: str = Query(default="India")
 ):
 
-    result = api_get("matches/live")
+    result = api_get(
+        "matches/live",
+        cache_ttl=20
+    )
 
     matches = result.get("data", [])
 
