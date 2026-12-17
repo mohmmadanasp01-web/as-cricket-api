@@ -10,7 +10,7 @@ from threading import Lock
 
 from fastapi import FastAPI, HTTPException, Query
 
-app = FastAPI(title="AS Cricket API 4.0")
+app = FastAPI(title="AS Cricket API 5.0")
 
 # ---------------- CONFIG ----------------
 
@@ -20,6 +20,8 @@ API_KEY = (
 )
 
 BASE = "https://api.bigballsdata.com/v1/cricket"
+
+IST = ZoneInfo("Asia/Kolkata")
 
 TEAMS = [
     "India",
@@ -35,8 +37,6 @@ TEAMS = [
     "Ireland",
     "Zimbabwe"
 ]
-
-IST = ZoneInfo("Asia/Kolkata")
 
 # ---------------- CACHE ----------------
 
@@ -112,13 +112,13 @@ def api_get(endpoint, params=None, cache_ttl=60):
 
             raise HTTPException(
                 status_code=429,
-                detail=f"Big Ball API rate limit reached. Retry after: {retry_after}"
+                detail=f"API rate limit reached. Retry after: {retry_after}"
             )
 
         if response.status_code in (401, 403):
             raise HTTPException(
                 status_code=response.status_code,
-                detail="API authentication or plan access failed. Check API key and plan."
+                detail="API authentication or plan access failed"
             )
 
         response.raise_for_status()
@@ -131,7 +131,9 @@ def api_get(endpoint, params=None, cache_ttl=60):
                 detail="Invalid Big Ball API response"
             )
 
-        if "error" in data and not isinstance(data.get("data"), (list, dict)):
+        if "error" in data and not isinstance(
+            data.get("data"), (list, dict)
+        ):
             raise HTTPException(
                 status_code=502,
                 detail=str(data["error"])
@@ -151,7 +153,7 @@ def api_get(endpoint, params=None, cache_ttl=60):
 
         raise HTTPException(
             status_code=502,
-            detail=f"Big Ball API connection failed: {str(error)}"
+            detail=f"Big Ball API connection failed: {error}"
         )
 
     except ValueError:
@@ -164,7 +166,6 @@ def api_get(endpoint, params=None, cache_ttl=60):
 # ---------------- HELPERS ----------------
 
 def normalize(value):
-
     return re.sub(
         r"[^a-z0-9]+",
         " ",
@@ -175,12 +176,49 @@ def normalize(value):
 def get_team_name(value):
 
     if isinstance(value, dict):
-        return value.get("name", "")
+        return (
+            value.get("name")
+            or value.get("display_name")
+            or value.get("team_name")
+            or ""
+        )
 
     if isinstance(value, str):
         return value
 
     return ""
+
+
+def match_date(match):
+
+    value = (
+        match.get("kickoff_utc")
+        or match.get("start_date")
+        or match.get("date")
+        or ""
+    )
+
+    if not value:
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")
+        )
+
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(IST)
+
+        return parsed.date()
+
+    except (ValueError, TypeError):
+        try:
+            return datetime.strptime(
+                str(value)[:10],
+                "%Y-%m-%d"
+            ).date()
+        except ValueError:
+            return None
 
 
 # ---------------- MEN'S FILTER ----------------
@@ -193,10 +231,8 @@ def is_mens_match(match):
 
         if isinstance(obj, dict):
             for value in obj.values():
-
                 if isinstance(value, str):
                     words.append(value)
-
                 elif isinstance(value, (dict, list)):
                     scan(value)
 
@@ -227,20 +263,34 @@ def is_mens_match(match):
 
 def belongs_to_team(match, team_name):
 
-    home = normalize(
-        get_team_name(match.get("home"))
-    )
+    home = normalize(get_team_name(match.get("home")))
+    away = normalize(get_team_name(match.get("away")))
 
-    away = normalize(
-        get_team_name(match.get("away"))
-    )
+    # Legacy response support
+    if not home:
+        home = normalize(get_team_name(match.get("home_team")))
+
+    if not away:
+        away = normalize(get_team_name(match.get("away_team")))
 
     target = normalize(team_name)
 
-    allowed = [
-        target,
-        target + " men"
-    ]
+    aliases = {
+        "india": ["india", "india men"],
+        "australia": ["australia", "australia men"],
+        "england": ["england", "england men"],
+        "pakistan": ["pakistan", "pakistan men"],
+        "new zealand": ["new zealand", "new zealand men"],
+        "south africa": ["south africa", "south africa men"],
+        "sri lanka": ["sri lanka", "sri lanka men"],
+        "bangladesh": ["bangladesh", "bangladesh men"],
+        "afghanistan": ["afghanistan", "afghanistan men"],
+        "west indies": ["west indies", "west indies men"],
+        "ireland": ["ireland", "ireland men"],
+        "zimbabwe": ["zimbabwe", "zimbabwe men"]
+    }
+
+    allowed = aliases.get(target, [target, target + " men"])
 
     return home in allowed or away in allowed
 
@@ -280,7 +330,8 @@ def date_range(days, upcoming=False):
         end = today + timedelta(days=days)
 
     else:
-        start = today - timedelta(days=days - 1)
+        # days=2: today + previous 2 days
+        start = today - timedelta(days=days)
         end = today
 
     return (
@@ -295,9 +346,6 @@ def fetch_matches(start, end, cache_ttl=120):
 
     all_matches = []
     api_total = 0
-
-    # API maximum page size is 200.
-    # Limit extra requests to control API usage.
 
     for page in range(3):
 
@@ -315,6 +363,9 @@ def fetch_matches(start, end, cache_ttl=120):
         )
 
         data = result.get("data", [])
+
+        if isinstance(data, dict):
+            data = data.get("matches", [])
 
         if not isinstance(data, list):
             data = []
@@ -344,7 +395,7 @@ def home():
 
     return {
         "app": "AS Cricket",
-        "version": "4.0",
+        "version": "5.0",
         "status": "Online",
         "provider": "Big Ball Sports API",
         "category": "Men's Cricket"
@@ -370,7 +421,6 @@ def live_matches(
 ):
 
     today = today_ist()
-
     yesterday = today - timedelta(days=1)
 
     matches, api_total = fetch_matches(
@@ -379,11 +429,14 @@ def live_matches(
         cache_ttl=30
     )
 
-    live = [
-        match for match in matches
-        if str(match.get("status", "")).lower()
-        in ["live", "in_progress"]
-    ]
+    live = []
+
+    for match in matches:
+
+        status = normalize(match.get("status"))
+
+        if status in ["live", "in progress", "in progress innings"]:
+            live.append(match)
 
     filtered = filter_matches(live, team)
 
@@ -412,16 +465,40 @@ def recent_matches(
     matches, api_total = fetch_matches(
         start,
         end,
-        cache_ttl=300
+        cache_ttl=120
     )
-
-    now = datetime.now(IST)
 
     recent = []
 
+    finished_statuses = [
+        "finished",
+        "complete",
+        "completed",
+        "result",
+        "abandoned",
+        "no result"
+    ]
+
     for match in matches:
 
-        if match.get("status") != "finished":
+        if not isinstance(match, dict):
+            continue
+
+        status = normalize(match.get("status"))
+
+        if status not in finished_statuses:
+            continue
+
+        date = match_date(match)
+
+        if date is None:
+            continue
+
+        if not (
+            today_ist() - timedelta(days=days)
+            <= date
+            <= today_ist()
+        ):
             continue
 
         recent.append(match)
@@ -429,7 +506,9 @@ def recent_matches(
     filtered = filter_matches(recent, team)
 
     filtered.sort(
-        key=lambda m: m.get("kickoff_utc", ""),
+        key=lambda m: str(
+            m.get("kickoff_utc", "")
+        ),
         reverse=True
     )
 
@@ -438,6 +517,8 @@ def recent_matches(
         "team": team,
         "category": "recent",
         "type": "men",
+        "date_from": start,
+        "date_to": end,
         "data": filtered,
         "total": len(filtered),
         "api_total": api_total,
@@ -468,15 +549,15 @@ def upcoming_matches(
 
     for match in matches:
 
-        if match.get("status") != "scheduled":
-            continue
+        status = normalize(match.get("status"))
 
-        upcoming.append(match)
+        if status in ["scheduled", "not started", "upcoming"]:
+            upcoming.append(match)
 
     filtered = filter_matches(upcoming, team)
 
     filtered.sort(
-        key=lambda m: m.get("kickoff_utc", "")
+        key=lambda m: str(m.get("kickoff_utc", ""))
     )
 
     return {
