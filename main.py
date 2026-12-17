@@ -3,18 +3,23 @@ import os
 import re
 import time
 import requests
-from datetime import datetime, timedelta, timezone
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from threading import Lock
+
 from fastapi import FastAPI, HTTPException, Query
 
-app = FastAPI(title="AS Cricket API 3.2")
+app = FastAPI(title="AS Cricket API 4.0")
 
-API_KEY = os.getenv("SPORTSSTATS_KEY")
-BASE = "https://api.sportstatsapi.com/api/v1/cricket"
+# ---------------- CONFIG ----------------
 
-HEADERS = {
-    "Authorization": f"Bearer {API_KEY}"
-}
+API_KEY = (
+    os.getenv("SPORTS_API_KEY")
+    or os.getenv("SPORTSSTATS_KEY")
+)
+
+BASE = "https://api.bigballsdata.com/v1/cricket"
 
 TEAMS = [
     "India",
@@ -31,10 +36,13 @@ TEAMS = [
     "Zimbabwe"
 ]
 
+IST = ZoneInfo("Asia/Kolkata")
+
 # ---------------- CACHE ----------------
 
 CACHE = {}
 CACHE_LOCK = Lock()
+
 
 def cache_get(key, allow_expired=False):
     with CACHE_LOCK:
@@ -57,13 +65,6 @@ def cache_set(key, data, ttl):
         }
 
 
-def make_cache_key(endpoint, params):
-    return (
-        endpoint,
-        tuple(sorted((params or {}).items()))
-    )
-
-
 # ---------------- API REQUEST ----------------
 
 def api_get(endpoint, params=None, cache_ttl=60):
@@ -71,10 +72,15 @@ def api_get(endpoint, params=None, cache_ttl=60):
     if not API_KEY:
         raise HTTPException(
             status_code=500,
-            detail="SPORTSSTATS_KEY missing"
+            detail="SPORTS_API_KEY missing in Render Environment"
         )
 
-    key = make_cache_key(endpoint, params)
+    params = params or {}
+
+    key = (
+        endpoint,
+        tuple(sorted(params.items()))
+    )
 
     cached = cache_get(key)
 
@@ -83,78 +89,79 @@ def api_get(endpoint, params=None, cache_ttl=60):
 
     stale = cache_get(key, allow_expired=True)
 
-    last_error = None
+    headers = {
+        "x-api-key": API_KEY,
+        "Accept": "application/json"
+    }
 
-    for attempt in range(3):
+    try:
+        response = requests.get(
+            f"{BASE}/{endpoint}",
+            headers=headers,
+            params=params,
+            timeout=25
+        )
 
-        try:
-            response = requests.get(
-                f"{BASE}/{endpoint}",
-                headers=HEADERS,
-                params=params,
-                timeout=25
-            )
-
-            if response.status_code == 429:
-
-                if stale is not None:
-                    return stale
-
-                if attempt < 2:
-                    retry_after = response.headers.get(
-                        "Retry-After"
-                    )
-
-                    try:
-                        delay = min(
-                            max(float(retry_after), 1),
-                            10
-                        ) if retry_after else 2 ** (attempt + 1)
-                    except (ValueError, TypeError):
-                        delay = 2 ** (attempt + 1)
-
-                    time.sleep(delay)
-                    continue
-
-                raise HTTPException(
-                    status_code=429,
-                    detail="SportstatsAPI rate limit reached. Please wait before trying again."
-                )
-
-            response.raise_for_status()
-
-            data = response.json()
-
-            if not isinstance(data, dict):
-                raise HTTPException(
-                    status_code=502,
-                    detail="Invalid API response"
-                )
-
-            cache_set(key, data, cache_ttl)
-
-            return data
-
-        except HTTPException:
-            raise
-
-        except requests.RequestException as error:
-
-            last_error = error
-
+        if response.status_code == 429:
             if stale is not None:
                 return stale
 
-            if attempt < 2:
-                time.sleep(2 ** attempt)
+            retry_after = response.headers.get(
+                "Retry-After", "unknown"
+            )
 
-    raise HTTPException(
-        status_code=502,
-        detail=f"SportstatsAPI connection failed: {last_error}"
-    )
+            raise HTTPException(
+                status_code=429,
+                detail=f"Big Ball API rate limit reached. Retry after: {retry_after}"
+            )
+
+        if response.status_code in (401, 403):
+            raise HTTPException(
+                status_code=response.status_code,
+                detail="API authentication or plan access failed. Check API key and plan."
+            )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        if not isinstance(data, dict):
+            raise HTTPException(
+                status_code=502,
+                detail="Invalid Big Ball API response"
+            )
+
+        if "error" in data and not isinstance(data.get("data"), (list, dict)):
+            raise HTTPException(
+                status_code=502,
+                detail=str(data["error"])
+            )
+
+        cache_set(key, data, cache_ttl)
+
+        return data
+
+    except HTTPException:
+        raise
+
+    except requests.RequestException as error:
+
+        if stale is not None:
+            return stale
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"Big Ball API connection failed: {str(error)}"
+        )
+
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail="Big Ball API returned invalid JSON"
+        )
 
 
-# ---------------- NORMALIZE ----------------
+# ---------------- HELPERS ----------------
 
 def normalize(value):
 
@@ -165,17 +172,10 @@ def normalize(value):
     ).strip()
 
 
-# ---------------- TEAM NAME ----------------
-
 def get_team_name(value):
 
     if isinstance(value, dict):
-        return (
-            value.get("display_name")
-            or value.get("name")
-            or value.get("team_name")
-            or ""
-        )
+        return value.get("name", "")
 
     if isinstance(value, str):
         return value
@@ -192,8 +192,7 @@ def is_mens_match(match):
     def scan(obj):
 
         if isinstance(obj, dict):
-
-            for key, value in obj.items():
+            for value in obj.values():
 
                 if isinstance(value, str):
                     words.append(value)
@@ -202,7 +201,6 @@ def is_mens_match(match):
                     scan(value)
 
         elif isinstance(obj, list):
-
             for item in obj:
                 scan(item)
 
@@ -222,57 +220,121 @@ def is_mens_match(match):
         "youth"
     ]
 
-    for word in excluded:
-
-        if word in text:
-            return False
-
-    return True
+    return not any(word in text for word in excluded)
 
 
-# ---------------- TEAM MATCH FILTER ----------------
+# ---------------- TEAM FILTER ----------------
 
 def belongs_to_team(match, team_name):
 
     home = normalize(
-        get_team_name(match.get("home_team"))
+        get_team_name(match.get("home"))
     )
 
     away = normalize(
-        get_team_name(match.get("away_team"))
+        get_team_name(match.get("away"))
     )
 
     target = normalize(team_name)
 
-    allowed_names = [
+    allowed = [
         target,
         target + " men"
     ]
 
-    return (
-        home in allowed_names
-        or away in allowed_names
-    )
+    return home in allowed or away in allowed
 
 
-def filter_matches(matches, team_name):
+def filter_matches(matches, team_name=None):
 
-    filtered = []
+    output = []
 
     for match in matches:
 
         if not isinstance(match, dict):
             continue
 
-        if not belongs_to_team(match, team_name):
-            continue
-
         if not is_mens_match(match):
             continue
 
-        filtered.append(match)
+        if team_name and not belongs_to_team(match, team_name):
+            continue
 
-    return filtered
+        output.append(match)
+
+    return output
+
+
+# ---------------- DATE HELPERS ----------------
+
+def today_ist():
+    return datetime.now(IST).date()
+
+
+def date_range(days, upcoming=False):
+
+    today = today_ist()
+
+    if upcoming:
+        start = today
+        end = today + timedelta(days=days)
+
+    else:
+        start = today - timedelta(days=days - 1)
+        end = today
+
+    return (
+        start.strftime("%Y-%m-%d"),
+        end.strftime("%Y-%m-%d")
+    )
+
+
+# ---------------- MATCH FETCH ----------------
+
+def fetch_matches(start, end, cache_ttl=120):
+
+    all_matches = []
+    api_total = 0
+
+    # API maximum page size is 200.
+    # Limit extra requests to control API usage.
+
+    for page in range(3):
+
+        params = {
+            "date": f"{start}:{end}",
+            "tz": "Asia/Kolkata",
+            "limit": 200,
+            "offset": page * 200
+        }
+
+        result = api_get(
+            "matches",
+            params,
+            cache_ttl=cache_ttl
+        )
+
+        data = result.get("data", [])
+
+        if not isinstance(data, list):
+            data = []
+
+        meta = result.get("meta", {})
+
+        if not isinstance(meta, dict):
+            meta = {}
+
+        api_total = meta.get("total", len(data))
+
+        all_matches.extend(data)
+
+        if len(data) < 200:
+            break
+
+        if len(all_matches) >= api_total:
+            break
+
+    return all_matches, api_total
 
 
 # ---------------- HOME ----------------
@@ -282,46 +344,14 @@ def home():
 
     return {
         "app": "AS Cricket",
-        "version": "3.2",
+        "version": "4.0",
         "status": "Online",
+        "provider": "Big Ball Sports API",
         "category": "Men's Cricket"
     }
 
 
 # ---------------- TEAMS ----------------
-
-def get_team_id(team_name):
-
-    result = api_get(
-        "teams",
-        {
-            "q": team_name,
-            "limit": 100
-        },
-        cache_ttl=86400
-    )
-
-    teams = result.get("data", [])
-
-    for team in teams:
-
-        if not isinstance(team, dict):
-            continue
-
-        name = normalize(team.get("name", ""))
-
-        if name in [
-            normalize(team_name),
-            normalize(team_name + " Men")
-        ]:
-
-            return team.get("id")
-
-    raise HTTPException(
-        status_code=404,
-        detail=f"Team not found: {team_name}"
-    )
-
 
 @app.get("/teams")
 def all_teams():
@@ -332,47 +362,6 @@ def all_teams():
     }
 
 
-# ---------------- TEAM MATCHES ----------------
-
-def get_team_matches(
-    team_name,
-    start,
-    end,
-    upcoming=False
-):
-
-    team_id = get_team_id(team_name)
-
-    params = {
-        "team_id": team_id,
-        "date_from": start.strftime("%Y-%m-%d"),
-        "date_to": end.strftime("%Y-%m-%d"),
-        "limit": 100,
-        "order": "asc" if upcoming else "desc"
-    }
-
-    if upcoming:
-        params["future"] = "true"
-
-    result = api_get(
-        "matches",
-        params,
-        cache_ttl=180
-    )
-
-    matches = result.get("data", [])
-
-    if not isinstance(matches, list):
-        matches = []
-
-    filtered = filter_matches(
-        matches,
-        team_name
-    )
-
-    return filtered, result, len(matches)
-
-
 # ---------------- LIVE MATCHES ----------------
 
 @app.get("/live")
@@ -380,20 +369,23 @@ def live_matches(
     team: str = Query(default="India")
 ):
 
-    result = api_get(
-        "matches/live",
-        cache_ttl=20
+    today = today_ist()
+
+    yesterday = today - timedelta(days=1)
+
+    matches, api_total = fetch_matches(
+        yesterday.strftime("%Y-%m-%d"),
+        today.strftime("%Y-%m-%d"),
+        cache_ttl=30
     )
 
-    matches = result.get("data", [])
+    live = [
+        match for match in matches
+        if str(match.get("status", "")).lower()
+        in ["live", "in_progress"]
+    ]
 
-    if not isinstance(matches, list):
-        matches = []
-
-    filtered = filter_matches(
-        matches,
-        team
-    )
+    filtered = filter_matches(live, team)
 
     return {
         "success": True,
@@ -402,8 +394,8 @@ def live_matches(
         "type": "men",
         "data": filtered,
         "total": len(filtered),
-        "api_total": len(matches),
-        "attribution": result.get("attribution", "")
+        "api_total": api_total,
+        "provider": "Big Ball Sports API"
     }
 
 
@@ -415,14 +407,30 @@ def recent_matches(
     days: int = Query(default=2, ge=1, le=7)
 ):
 
-    now = datetime.now(timezone.utc)
+    start, end = date_range(days)
 
-    start = now - timedelta(days=days)
-
-    matches, result, api_count = get_team_matches(
-        team,
+    matches, api_total = fetch_matches(
         start,
-        now
+        end,
+        cache_ttl=300
+    )
+
+    now = datetime.now(IST)
+
+    recent = []
+
+    for match in matches:
+
+        if match.get("status") != "finished":
+            continue
+
+        recent.append(match)
+
+    filtered = filter_matches(recent, team)
+
+    filtered.sort(
+        key=lambda m: m.get("kickoff_utc", ""),
+        reverse=True
     )
 
     return {
@@ -430,10 +438,10 @@ def recent_matches(
         "team": team,
         "category": "recent",
         "type": "men",
-        "data": matches,
-        "total": len(matches),
-        "api_total": api_count,
-        "attribution": result.get("attribution", "")
+        "data": filtered,
+        "total": len(filtered),
+        "api_total": api_total,
+        "provider": "Big Ball Sports API"
     }
 
 
@@ -445,30 +453,109 @@ def upcoming_matches(
     days: int = Query(default=30, ge=1, le=90)
 ):
 
-    now = datetime.now(timezone.utc)
-
-    end = now + timedelta(days=days)
-
-    matches, result, api_count = get_team_matches(
-        team,
-        now,
-        end,
+    start, end = date_range(
+        days,
         upcoming=True
     )
 
-    meta = result.get("meta", {})
+    matches, api_total = fetch_matches(
+        start,
+        end,
+        cache_ttl=300
+    )
 
-    if not isinstance(meta, dict):
-        meta = {}
+    upcoming = []
+
+    for match in matches:
+
+        if match.get("status") != "scheduled":
+            continue
+
+        upcoming.append(match)
+
+    filtered = filter_matches(upcoming, team)
+
+    filtered.sort(
+        key=lambda m: m.get("kickoff_utc", "")
+    )
 
     return {
         "success": True,
         "team": team,
         "category": "upcoming",
         "type": "men",
-        "data": matches,
-        "total": len(matches),
-        "api_total": api_count,
-        "api_warnings": meta.get("warnings", []),
-        "attribution": result.get("attribution", "")
+        "data": filtered,
+        "total": len(filtered),
+        "api_total": api_total,
+        "provider": "Big Ball Sports API"
+    }
+
+
+# ---------------- MATCH DETAILS ----------------
+
+@app.get("/match/{match_id}")
+def match_details(match_id: str):
+
+    result = api_get(
+        f"matches/{match_id}",
+        cache_ttl=120
+    )
+
+    return {
+        "success": True,
+        "data": result.get("data"),
+        "provider": "Big Ball Sports API"
+    }
+
+
+# ---------------- SCORECARD ----------------
+
+@app.get("/scorecard/{match_id}")
+def scorecard(match_id: str):
+
+    result = api_get(
+        f"matches/{match_id}/scorecard",
+        cache_ttl=120
+    )
+
+    return {
+        "success": True,
+        "data": result.get("data"),
+        "provider": "Big Ball Sports API"
+    }
+
+
+# ---------------- LIVE MATCH STATE ----------------
+
+@app.get("/state/{match_id}")
+def match_state(match_id: str):
+
+    result = api_get(
+        f"matches/{match_id}/state",
+        cache_ttl=30
+    )
+
+    return {
+        "success": True,
+        "data": result.get("data"),
+        "meta": result.get("meta", {}),
+        "provider": "Big Ball Sports API"
+    }
+
+
+# ---------------- SERIES ----------------
+
+@app.get("/series")
+def cricket_series():
+
+    result = api_get(
+        "series",
+        cache_ttl=3600
+    )
+
+    return {
+        "success": True,
+        "data": result.get("data", []),
+        "total": result.get("meta", {}).get("count", 0),
+        "provider": "Big Ball Sports API"
     }
