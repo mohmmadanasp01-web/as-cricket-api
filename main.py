@@ -224,12 +224,12 @@ def get_team_name(value):
 
 
 def get_match_date(match):
-
     return (
         match.get("date")
         or match.get("start_time")
         or match.get("scheduled_at")
         or match.get("datetime")
+        or match.get("kickoff_utc")
         or match.get("kickoff")
         or ""
     )
