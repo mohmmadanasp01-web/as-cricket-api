@@ -1,889 +1,660 @@
 
-package com.anas.ascricket
+import os
+import time
+import logging
+import requests
 
-import android.app.Activity
-import android.os.Bundle
-import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.*
-import org.json.JSONArray
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
+from datetime import datetime, timedelta, timezone
+from threading import Lock
+from typing import Optional
 
-class MainActivity : Activity() {
+from fastapi import FastAPI, Query, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 
-    private val baseUrl = "https://as-cricket-api-1.onrender.com"
+# ==================================================
+# AS CRICKET API 6.0
+# ==================================================
 
-    private val bgColor = Color.rgb(10, 16, 31)
-    private val cardColor = Color.rgb(20, 29, 49)
-    private val orange = Color.rgb(255, 145, 40)
-    private val blue = Color.rgb(45, 145, 255)
-    private val white = Color.WHITE
-    private val grey = Color.rgb(160, 172, 190)
+app = FastAPI(
+    title="AS Cricket API 6.0",
+    description="AS Cricket - Live, Recent and Upcoming Matches",
+    version="6.0"
+)
 
-    private val teams = listOf(
-        "India",
-        "Pakistan",
-        "England",
-        "Sri Lanka",
-        "New Zealand",
-        "Ireland",
-        "Zimbabwe",
-        "Bangladesh",
-        "Australia",
-        "Afghanistan"
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("AS_CRICKET")
+
+# ==================================================
+# CONFIG
+# ==================================================
+
+API_KEY = (
+    os.getenv("SPORTS_API_KEY")
+    or os.getenv("SPORTSSTATS_KEY")
+)
+
+BASE_URL = "https://api.bigballsdata.com/v1/cricket"
+
+HEADERS = {
+    "Authorization": f"Bearer {API_KEY}",
+    "Accept": "application/json",
+    "User-Agent": "AS-Cricket/6.0"
+}
+
+TIMEOUT = 20
+CACHE = {}
+CACHE_LOCK = Lock()
+
+TEAMS = [
+    {"name": "India", "flag": "🇮🇳"},
+    {"name": "Pakistan", "flag": "🇵🇰"},
+    {"name": "England", "flag": "🏴"},
+    {"name": "Sri Lanka", "flag": "🇱🇰"},
+    {"name": "New Zealand", "flag": "🇳🇿"},
+    {"name": "Ireland", "flag": "🇮🇪"},
+    {"name": "Zimbabwe", "flag": "🇿🇼"},
+    {"name": "Bangladesh", "flag": "🇧🇩"},
+    {"name": "Australia", "flag": "🇦🇺"},
+    {"name": "Afghanistan", "flag": "🇦🇫"},
+]
+
+# ==================================================
+# CACHE
+# ==================================================
+
+def cache_get(key):
+    with CACHE_LOCK:
+        item = CACHE.get(key)
+
+        if not item:
+            return None
+
+        data, expiry = item
+
+        if time.time() > expiry:
+            CACHE.pop(key, None)
+            return None
+
+        return data
+
+
+def cache_set(key, data, ttl=30):
+    with CACHE_LOCK:
+        CACHE[key] = (data, time.time() + ttl)
+
+
+# ==================================================
+# API REQUEST
+# ==================================================
+
+def api_get(path, params=None, ttl=30):
+
+    if not API_KEY:
+        raise HTTPException(
+            status_code=500,
+            detail="SPORTS_API_KEY environment variable is missing"
+        )
+
+    cache_key = path + str(sorted((params or {}).items()))
+
+    cached = cache_get(cache_key)
+
+    if cached is not None:
+        return cached
+
+    url = f"{BASE_URL}{path}"
+
+    try:
+        response = requests.get(
+            url,
+            headers=HEADERS,
+            params=params or {},
+            timeout=TIMEOUT
+        )
+
+        if response.status_code == 401:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing Big Ball API key"
+            )
+
+        if response.status_code == 403:
+            raise HTTPException(
+                status_code=403,
+                detail="API plan does not allow this request"
+            )
+
+        if response.status_code == 429:
+            raise HTTPException(
+                status_code=429,
+                detail="API request limit reached. Try again later."
+            )
+
+        response.raise_for_status()
+
+        result = response.json()
+
+        cache_set(cache_key, result, ttl)
+
+        return result
+
+    except HTTPException:
+        raise
+
+    except requests.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="Sports API request timed out"
+        )
+
+    except requests.RequestException as error:
+        logger.error("API request failed: %s", error)
+
+        raise HTTPException(
+            status_code=502,
+            detail="Sports API connection failed"
+        )
+
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail="Invalid JSON received from Sports API"
+        )
+
+
+# ==================================================
+# DATA HELPERS
+# ==================================================
+
+def extract_data(response):
+
+    if isinstance(response, list):
+        return response
+
+    if isinstance(response, dict):
+        data = response.get("data", [])
+
+        if isinstance(data, list):
+            return data
+
+        if isinstance(data, dict):
+            return [data]
+
+    return []
+
+
+def team_name(value):
+
+    if isinstance(value, dict):
+        return (
+            value.get("name")
+            or value.get("team_name")
+            or value.get("short_name")
+            or "Unknown"
+        )
+
+    return str(value or "Unknown")
+
+
+def get_teams(match):
+
+    home = team_name(
+        match.get("home")
+        or match.get("home_team")
     )
 
-    private var selectedTeam = "India"
-    private var currentPage = "home"
-    private var currentTab = "live"
+    away = team_name(
+        match.get("away")
+        or match.get("away_team")
+    )
 
-    private lateinit var root: LinearLayout
-    private lateinit var content: LinearLayout
-    private lateinit var bottomBar: LinearLayout
-    private lateinit var titleText: TextView
+    return home, away
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        showHome()
-    }
 
-    private fun background(color: Int, radius: Float): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(color)
-            cornerRadius = radius
+def get_status(match):
+
+    return str(
+        match.get("status")
+        or match.get("state")
+        or match.get("match_status")
+        or ""
+    ).lower().strip()
+
+
+def get_match_date(match):
+
+    return (
+        match.get("date")
+        or match.get("start_time")
+        or match.get("scheduled_at")
+        or match.get("datetime")
+        or ""
+    )
+
+
+def get_score(match):
+
+    score = match.get("score") or {}
+
+    if not isinstance(score, dict):
+        score = {}
+
+    home_score = (
+        score.get("home")
+        or match.get("home_score")
+        or match.get("home_runs")
+    )
+
+    away_score = (
+        score.get("away")
+        or match.get("away_score")
+        or match.get("away_runs")
+    )
+
+    return home_score, away_score
+
+
+def normalize_match(match):
+
+    home, away = get_teams(match)
+    home_score, away_score = get_score(match)
+
+    result = dict(match)
+
+    result["id"] = (
+        match.get("id")
+        or match.get("match_id")
+        or match.get("code")
+        or ""
+    )
+
+    result["home"] = home
+    result["away"] = away
+
+    result["home_score"] = home_score
+    result["away_score"] = away_score
+
+    result["date"] = get_match_date(match)
+    result["status"] = get_status(match)
+
+    result["venue"] = (
+        match.get("venue")
+        or match.get("ground")
+        or ""
+    )
+
+    result["league"] = (
+        match.get("league")
+        or match.get("series")
+        or match.get("competition")
+        or ""
+    )
+
+    return result
+
+
+def filter_team(matches, team):
+
+    if not team or team.lower() == "all":
+        return matches
+
+    selected = team.lower().strip()
+
+    output = []
+
+    for match in matches:
+
+        home, away = get_teams(match)
+
+        if (
+            selected in home.lower()
+            or selected in away.lower()
+        ):
+            output.append(match)
+
+    return output
+
+
+def status_matches(match, category):
+
+    status = get_status(match)
+
+    if category == "live":
+        return any(word in status for word in [
+            "live",
+            "in progress",
+            "in_progress",
+            "innings"
+        ])
+
+    if category == "recent":
+        return any(word in status for word in [
+            "finished",
+            "complete",
+            "completed",
+            "result",
+            "abandoned"
+        ])
+
+    if category == "upcoming":
+        return any(word in status for word in [
+            "scheduled",
+            "upcoming",
+            "not started",
+            "fixture",
+            "preview"
+        ])
+
+    return False
+
+
+# ==================================================
+# MATCH FETCHER
+# ==================================================
+
+def fetch_matches(category="live", limit=100):
+
+    response = api_get(
+        "/matches",
+        params={
+            "limit": limit,
+            "status": category
+        },
+        ttl=30 if category == "live" else 120
+    )
+
+    return extract_data(response)
+
+
+def build_match_response(team, category, limit=100):
+
+    try:
+        raw_matches = fetch_matches(category, limit)
+
+        matches = [
+            normalize_match(match)
+            for match in raw_matches
+            if isinstance(match, dict)
+        ]
+
+        matches = [
+            match for match in matches
+            if status_matches(match, category)
+        ]
+
+        matches = filter_team(matches, team)
+
+        return {
+            "success": True,
+            "team": team,
+            "category": category,
+            "data": matches,
+            "total": len(matches),
+            "provider": "Big Ball Sports API"
         }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        logger.exception("Match processing failed")
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
+
+
+# ==================================================
+# HOME
+# ==================================================
+
+@app.get("/")
+def home():
+
+    return {
+        "success": True,
+        "assistant": "AS Cricket",
+        "version": "6.0",
+        "status": "Online",
+        "provider": "Big Ball Sports API"
     }
 
-    private fun text(
-        value: String,
-        size: Float,
-        color: Int = white,
-        bold: Boolean = false
-    ): TextView {
-        return TextView(this).apply {
-            text = value
-            textSize = size
-            setTextColor(color)
-            if (bold) setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER_VERTICAL
-        }
-    }
 
-    private fun button(
-        value: String,
-        selected: Boolean = false,
-        onClick: () -> Unit
-    ): TextView {
-        return TextView(this).apply {
-            text = value
-            textSize = 13f
-            setTextColor(if (selected) white else grey)
-            gravity = Gravity.CENTER
-            setPadding(18, 11, 18, 11)
-            background = background(
-                if (selected) orange else cardColor,
-                30f
+# ==================================================
+# LIVE MATCHES
+# ==================================================
+
+@app.get("/live")
+def live_matches(
+    team: str = Query(default="all"),
+    limit: int = Query(default=100, ge=1, le=200)
+):
+
+    return build_match_response(
+        team,
+        "live",
+        limit
+    )
+
+
+# ==================================================
+# RECENT MATCHES
+# ==================================================
+
+@app.get("/recent")
+def recent_matches(
+    team: str = Query(default="all"),
+    days: int = Query(default=2, ge=1, le=365),
+    limit: int = Query(default=100, ge=1, le=200)
+):
+
+    result = build_match_response(
+        team,
+        "recent",
+        limit
+    )
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    filtered = []
+
+    for match in result["data"]:
+
+        date_text = match.get("date")
+
+        try:
+            match_date = datetime.fromisoformat(
+                str(date_text).replace("Z", "+00:00")
             )
-            setOnClickListener { onClick() }
-        }
-    }
 
-    private fun makeLayout(page: String) {
-        currentPage = page
-
-        root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bgColor)
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(20, 18, 20, 14)
-        }
-
-        val logo = ImageView(this).apply {
-            setImageResource(R.drawable.as_cricket_logo)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }
-
-        header.addView(
-            logo,
-            LinearLayout.LayoutParams(45, 45)
-        )
-
-        val heading = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(12, 0, 0, 0)
-        }
-
-        heading.addView(
-            text("AS CRICKET", 19f, white, true)
-        )
-
-        heading.addView(
-            text("CRICKET LIVE CENTER", 10f, grey, true)
-        )
-
-        header.addView(
-            heading,
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-
-        val refresh = TextView(this).apply {
-            text = "⟳"
-            textSize = 28f
-            setTextColor(orange)
-            gravity = Gravity.CENTER
-            setOnClickListener {
-                if (currentPage == "home") {
-                    loadMatches("all", "live")
-                } else if (currentPage == "team") {
-                    loadMatches(selectedTeam, currentTab)
-                }
-            }
-        }
-
-        header.addView(refresh, LinearLayout.LayoutParams(40, 45))
-
-        root.addView(header)
-
-        val divider = View(this).apply {
-            setBackgroundColor(Color.rgb(35, 47, 68))
-        }
-
-        root.addView(
-            divider,
-            LinearLayout.LayoutParams(-1, 1)
-        )
-
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-        }
-
-        content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(16, 18, 16, 20)
-        }
-
-        scroll.addView(content)
-
-        root.addView(
-            scroll,
-            LinearLayout.LayoutParams(0, 0, 1f)
-        )
-
-        createBottomBar()
-
-        root.addView(bottomBar)
-
-        setContentView(root)
-    }
-
-    private fun createBottomBar() {
-        bottomBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(10, 10, 10, 12)
-            setBackgroundColor(Color.rgb(15, 23, 40))
-        }
-
-        val teamButton = navItem("TEAMS", currentPage == "teams") {
-            showTeams()
-        }
-
-        val homeButton = TextView(this).apply {
-            text = "⌂"
-            textSize = 28f
-            setTextColor(white)
-            gravity = Gravity.CENTER
-            background = background(orange, 100f)
-            elevation = 8f
-            setOnClickListener {
-                showHome()
-            }
-        }
-
-        val profileButton = navItem("PROFILE", currentPage == "profile") {
-            showProfile()
-        }
-
-        bottomBar.addView(
-            teamButton,
-            LinearLayout.LayoutParams(0, 52, 1f)
-        )
-
-        bottomBar.addView(
-            homeButton,
-            LinearLayout.LayoutParams(58, 58)
-        )
-
-        bottomBar.addView(
-            profileButton,
-            LinearLayout.LayoutParams(0, 52, 1f)
-        )
-    }
-
-    private fun navItem(
-        label: String,
-        selected: Boolean,
-        action: () -> Unit
-    ): TextView {
-        return TextView(this).apply {
-            text = label
-            textSize = 12f
-            gravity = Gravity.CENTER
-            setTextColor(if (selected) orange else grey)
-            setTypeface(null, Typeface.BOLD)
-            setOnClickListener { action() }
-        }
-    }
-
-    // HOME: ALL COUNTRIES LIVE MATCHES
-
-    private fun showHome() {
-        makeLayout("home")
-
-        content.addView(
-            text("LIVE MATCH CENTER", 21f, white, true)
-        )
-
-        content.addView(
-            text(
-                "Live cricket matches from around the world",
-                12f,
-                grey
-            )
-        )
-
-        addSpace(18)
-
-        val liveLabel = TextView(this).apply {
-            text = "●  LIVE NOW"
-            textSize = 13f
-            setTextColor(Color.rgb(255, 80, 80))
-            setTypeface(null, Typeface.BOLD)
-            setPadding(14, 10, 14, 10)
-            background = background(cardColor, 12f)
-        }
-
-        content.addView(liveLabel)
-
-        addSpace(12)
-
-        loadMatches("all", "live")
-    }
-
-    // TEAMS PAGE
-
-    private fun showTeams() {
-        makeLayout("teams")
-
-        content.addView(
-            text("INTERNATIONAL TEAMS", 21f, white, true)
-        )
-
-        content.addView(
-            text("Choose a team to explore matches", 12f, grey)
-        )
-
-        addSpace(18)
-
-        val search = EditText(this).apply {
-            hint = "Search team..."
-            setHintTextColor(grey)
-            setTextColor(white)
-            textSize = 14f
-            singleLine = true
-            setPadding(16, 12, 16, 12)
-            background = background(cardColor, 14f)
-        }
-
-        content.addView(
-            search,
-            LinearLayout.LayoutParams(-1, 52)
-        )
-
-        addSpace(15)
-
-        val teamContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        content.addView(teamContainer)
-
-        fun displayTeams(query: String) {
-            teamContainer.removeAllViews()
-
-            val filtered = teams.filter {
-                it.contains(query, ignoreCase = true)
-            }
-
-            if (filtered.isEmpty()) {
-                teamContainer.addView(
-                    text("No team found", 14f, grey)
-                )
-                return
-            }
-
-            filtered.forEach { team ->
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(16, 15, 16, 15)
-                    background = background(cardColor, 16f)
-                    setOnClickListener {
-                        selectedTeam = team
-                        currentTab = "live"
-                        showTeamDetail()
-                    }
-                }
-
-                val flag = text(teamFlag(team), 27f)
-                card.addView(flag)
-
-                val name = text(team, 16f, white, true)
-                name.setPadding(15, 0, 0, 0)
-
-                card.addView(
-                    name,
-                    LinearLayout.LayoutParams(0, -2, 1f)
+            if match_date.tzinfo is None:
+                match_date = match_date.replace(
+                    tzinfo=timezone.utc
                 )
 
-                card.addView(
-                    text("›", 28f, orange, true)
+            if match_date >= cutoff:
+                filtered.append(match)
+
+        except (ValueError, TypeError):
+            continue
+
+    result["data"] = filtered
+    result["total"] = len(filtered)
+    result["days"] = days
+
+    return result
+
+
+# ==================================================
+# UPCOMING MATCHES
+# ==================================================
+
+@app.get("/upcoming")
+def upcoming_matches(
+    team: str = Query(default="all"),
+    days: int = Query(default=30, ge=1, le=365),
+    limit: int = Query(default=100, ge=1, le=200)
+):
+
+    result = build_match_response(
+        team,
+        "upcoming",
+        limit
+    )
+
+    now = datetime.now(timezone.utc)
+    cutoff = now + timedelta(days=days)
+
+    filtered = []
+
+    for match in result["data"]:
+
+        date_text = match.get("date")
+
+        try:
+            match_date = datetime.fromisoformat(
+                str(date_text).replace("Z", "+00:00")
+            )
+
+            if match_date.tzinfo is None:
+                match_date = match_date.replace(
+                    tzinfo=timezone.utc
                 )
 
-                val params = LinearLayout.LayoutParams(-1, -2)
-                params.bottomMargin = 10
+            if now <= match_date <= cutoff:
+                filtered.append(match)
 
-                teamContainer.addView(card, params)
-            }
-        }
+        except (ValueError, TypeError):
+            continue
 
-        search.addTextChangedListener(
-            object : android.text.TextWatcher {
-                override fun beforeTextChanged(
-                    s: CharSequence?,
-                    start: Int,
-                    count: Int,
-                    after: Int
-                ) {}
+    result["data"] = filtered
+    result["total"] = len(filtered)
+    result["days"] = days
 
-                override fun onTextChanged(
-                    s: CharSequence?,
-                    start: Int,
-                    before: Int,
-                    count: Int
-                ) {
-                    displayTeams(s.toString())
-                }
+    return result
 
-                override fun afterTextChanged(
-                    s: android.text.Editable?
-                ) {}
-            }
-        )
 
-        displayTeams("")
+# ==================================================
+# TEAMS
+# ==================================================
+
+@app.get("/teams")
+def get_teams_list():
+
+    return {
+        "success": True,
+        "total": len(TEAMS),
+        "data": TEAMS
     }
 
-    // TEAM DETAIL PAGE
 
-    private fun showTeamDetail() {
-        makeLayout("team")
+# ==================================================
+# MATCH DETAILS
+# ==================================================
 
-        content.addView(
-            text(
-                teamFlag(selectedTeam) + "  " + selectedTeam,
-                24f,
-                white,
-                true
-            )
+@app.get("/match/{match_id}")
+def match_details(match_id: str):
+
+    if not match_id.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Match ID is required"
         )
 
-        content.addView(
-            text("TEAM MATCH CENTER", 11f, grey, true)
-        )
+    result = api_get(
+        f"/matches/{match_id}",
+        ttl=30
+    )
 
-        addSpace(20)
+    data = result.get("data", result)
 
-        val tabs = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
+    if isinstance(data, dict):
+        data = normalize_match(data)
 
-        val live = button("LIVE", currentTab == "live") {
-            currentTab = "live"
-            showTeamDetail()
-        }
-
-        val recent = button("RECENT", currentTab == "recent") {
-            currentTab = "recent"
-            showTeamDetail()
-        }
-
-        val upcoming = button("UPCOMING", currentTab == "upcoming") {
-            currentTab = "upcoming"
-            showTeamDetail()
-        }
-
-        tabs.addView(
-            live,
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-
-        tabs.addView(
-            recent,
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-
-        tabs.addView(
-            upcoming,
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-
-        content.addView(tabs)
-
-        addSpace(18)
-
-        loadMatches(selectedTeam, currentTab)
+    return {
+        "success": True,
+        "data": data
     }
 
-    // PROFILE PAGE
 
-    private fun showProfile() {
-        makeLayout("profile")
+# ==================================================
+# SCORECARD
+# ==================================================
 
-        addSpace(25)
+@app.get("/scorecard/{match_id}")
+def match_scorecard(match_id: str):
 
-        val logo = ImageView(this).apply {
-            setImageResource(R.drawable.as_cricket_logo)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }
+    result = api_get(
+        f"/matches/{match_id}/scorecard",
+        ttl=60
+    )
 
-        val logoBox = LinearLayout(this).apply {
-            gravity = Gravity.CENTER
-            addView(logo, LinearLayout.LayoutParams(105, 105))
-        }
-
-        content.addView(logoBox)
-
-        addSpace(18)
-
-        val heading = text("AS CRICKET", 23f, white, true)
-        heading.gravity = Gravity.CENTER
-        content.addView(heading)
-
-        val sub = text("Your Cricket World", 13f, grey)
-        sub.gravity = Gravity.CENTER
-        content.addView(sub)
-
-        addSpace(28)
-
-        val info = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(18, 18, 18, 18)
-            background = background(cardColor, 18f)
-        }
-
-        info.addView(text("APP INFORMATION", 14f, orange, true))
-        addSpaceTo(info, 15)
-
-        info.addView(text("App Name: AS CRICKET", 14f))
-        addSpaceTo(info, 12)
-
-        info.addView(text("Version: 1.0", 14f))
-        addSpaceTo(info, 12)
-
-        info.addView(text("Cricket Live Center", 14f, grey))
-
-        content.addView(
-            info,
-            LinearLayout.LayoutParams(-1, -2)
-        )
+    return {
+        "success": True,
+        "match_id": match_id,
+        "data": result.get("data", result),
+        "meta": result.get("meta", {})
     }
 
-    // API MATCH LOADING
 
-    private fun loadMatches(team: String, category: String) {
-        val loading = TextView(this).apply {
-            text = "Loading matches..."
-            textSize = 14f
-            setTextColor(grey)
-            gravity = Gravity.CENTER
-            setPadding(10, 30, 10, 30)
-        }
+# ==================================================
+# LIVE MATCH STATE
+# ==================================================
 
-        content.addView(loading)
+@app.get("/state/{match_id}")
+def match_state(match_id: str):
 
-        val encodedTeam = URLEncoder.encode(team, "UTF-8")
+    result = api_get(
+        f"/matches/{match_id}/state",
+        ttl=15
+    )
 
-        val path = when (category) {
-            "recent" -> "/recent?team=$encodedTeam&days=2"
-            "upcoming" -> "/upcoming?team=$encodedTeam&days=30"
-            else -> "/live?team=$encodedTeam"
-        }
-
-        Thread {
-            try {
-                val connection = URL(baseUrl + path)
-                    .openConnection() as HttpURLConnection
-
-                connection.requestMethod = "GET"
-                connection.connectTimeout = 15000
-                connection.readTimeout = 15000
-
-                val responseCode = connection.responseCode
-
-                val stream = if (responseCode in 200..299) {
-                    connection.inputStream
-                } else {
-                    connection.errorStream
-                }
-
-                val response = stream.bufferedReader().use {
-                    it.readText()
-                }
-
-                connection.disconnect()
-
-                runOnUiThread {
-                    loading.visibility = View.GONE
-
-                    if (responseCode !in 200..299) {
-                        showMessage(
-                            "Server error: $responseCode"
-                        )
-                    } else {
-                        try {
-                            val json = JSONObject(response)
-                            val matches = json.optJSONArray("data")
-                                ?: JSONArray()
-
-                            if (matches.length() == 0) {
-                                showMessage(
-                                    when (category) {
-                                        "live" -> "No live matches right now"
-                                        "recent" -> "No recent matches found"
-                                        else -> "No upcoming matches found"
-                                    }
-                                )
-                            } else {
-                                for (i in 0 until matches.length()) {
-                                    val match = matches.optJSONObject(i)
-                                    if (match != null) {
-                                        addMatchCard(match)
-                                    }
-                                }
-                            }
-                        } catch (e: Exception) {
-                            showMessage("Unable to read match data")
-                        }
-                    }
-                }
-
-            } catch (e: Exception) {
-                runOnUiThread {
-                    loading.visibility = View.GONE
-                    showMessage("Internet connection error")
-                }
-            }
-        }.start()
+    return {
+        "success": True,
+        "match_id": match_id,
+        "data": result.get("data", result),
+        "meta": result.get("meta", {})
     }
 
-    // MATCH CARD
 
-    private fun addMatchCard(match: JSONObject) {
-        val home = getTeamName(
-            match,
-            arrayOf("home", "home_team", "homeTeam", "team1")
-        )
+# ==================================================
+# SERIES
+# ==================================================
 
-        val away = getTeamName(
-            match,
-            arrayOf("away", "away_team", "awayTeam", "team2")
-        )
+@app.get("/series")
+def get_series():
 
-        val homeScore = getValue(
-            match,
-            arrayOf("home_score", "homeScore", "score_home")
-        )
+    result = api_get(
+        "/series",
+        ttl=600
+    )
 
-        val awayScore = getValue(
-            match,
-            arrayOf("away_score", "awayScore", "score_away")
-        )
-
-        val status = getValue(
-            match,
-            arrayOf("status", "match_status", "state")
-        )
-
-        val venue = getValue(
-            match,
-            arrayOf("venue", "ground", "location")
-        )
-
-        val date = getValue(
-            match,
-            arrayOf("date", "start_time", "match_date", "datetime")
-        )
-
-        val league = getValue(
-            match,
-            arrayOf("league_name", "series", "tournament", "competition")
-        )
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(16, 16, 16, 16)
-            background = background(cardColor, 18f)
-        }
-
-        val top = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        top.addView(
-            text(
-                if (league.isNotEmpty()) league else "CRICKET MATCH",
-                11f,
-                grey,
-                true
-            ),
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-
-        val liveText = TextView(this).apply {
-            text = status.ifEmpty { "MATCH" }
-            textSize = 10f
-            setTextColor(
-                if (status.contains("live", true) ||
-                    status.contains("progress", true)
-                ) Color.rgb(255, 85, 85) else orange
-            )
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-        }
-
-        top.addView(liveText)
-        card.addView(top)
-
-        addSpaceTo(card, 18)
-
-        val teamsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val homeBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-        }
-
-        homeBox.addView(
-            text(teamFlag(home), 30f).apply {
-                gravity = Gravity.CENTER
-            }
-        )
-
-        homeBox.addView(
-            text(home, 13f, white, true).apply {
-                gravity = Gravity.CENTER
-            }
-        )
-
-        homeBox.addView(
-            text(homeScore.ifEmpty { "—" }, 14f, orange, true).apply {
-                gravity = Gravity.CENTER
-            }
-        )
-
-        val vs = TextView(this).apply {
-            text = "VS"
-            textSize = 15f
-            setTextColor(blue)
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-        }
-
-        val awayBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-        }
-
-        awayBox.addView(
-            text(teamFlag(away), 30f).apply {
-                gravity = Gravity.CENTER
-            }
-        )
-
-        awayBox.addView(
-            text(away, 13f, white, true).apply {
-                gravity = Gravity.CENTER
-            }
-        )
-
-        awayBox.addView(
-            text(awayScore.ifEmpty { "—" }, 14f, orange, true).apply {
-                gravity = Gravity.CENTER
-            }
-        )
-
-        teamsRow.addView(
-            homeBox,
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-
-        teamsRow.addView(
-            vs,
-            LinearLayout.LayoutParams(45, -2)
-        )
-
-        teamsRow.addView(
-            awayBox,
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-
-        card.addView(teamsRow)
-
-        addSpaceTo(card, 15)
-
-        val details = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        if (date.isNotEmpty()) {
-            details.addView(
-                text("◷  $date", 11f, grey)
-            )
-        }
-
-        if (venue.isNotEmpty()) {
-            details.addView(
-                text("⌖  $venue", 11f, grey)
-            )
-        }
-
-        card.addView(details)
-
-        val params = LinearLayout.LayoutParams(-1, -2)
-        params.bottomMargin = 14
-
-        content.addView(card, params)
+    return {
+        "success": True,
+        "data": extract_data(result),
+        "total": len(extract_data(result))
     }
 
-    // JSON HELPERS
 
-    private fun getValue(
-        json: JSONObject,
-        keys: Array<String>
-    ): String {
-        for (key in keys) {
-            if (!json.has(key) || json.isNull(key)) continue
+# ==================================================
+# HEALTH CHECK
+# ==================================================
 
-            val value = json.opt(key)
+@app.get("/health")
+def health():
 
-            if (value is JSONObject) {
-                val nested = value.optString("name")
-                if (nested.isNotEmpty()) return nested
-            } else if (value is JSONArray) {
-                continue
-            } else {
-                val result = value.toString()
-                if (result.isNotEmpty() && result != "null") {
-                    return result
-                }
-            }
-        }
-
-        return ""
+    return {
+        "success": True,
+        "status": "healthy",
+        "service": "AS Cricket API",
+        "version": "6.0"
     }
-
-    private fun getTeamName(
-        json: JSONObject,
-        keys: Array<String>
-    ): String {
-        for (key in keys) {
-            if (!json.has(key) || json.isNull(key)) continue
-
-            val value = json.opt(key)
-
-            if (value is JSONObject) {
-                val name = value.optString("name")
-                    .ifEmpty { value.optString("team_name") }
-
-                if (name.isNotEmpty()) return name
-            } else {
-                val result = value.toString()
-                if (result.isNotEmpty() && result != "null") {
-                    return result
-                }
-            }
-        }
-
-        return "Team"
-    }
-
-    private fun teamFlag(team: String): String {
-        return when {
-            team.contains("India", true) -> "🇮🇳"
-            team.contains("Pakistan", true) -> "🇵🇰"
-            team.contains("England", true) -> "🏴"
-            team.contains("Sri Lanka", true) -> "🇱🇰"
-            team.contains("New Zealand", true) -> "🇳🇿"
-            team.contains("Ireland", true) -> "🇮🇪"
-            team.contains("Zimbabwe", true) -> "🇿🇼"
-            team.contains("Bangladesh", true) -> "🇧🇩"
-            team.contains("Australia", true) -> "🇦🇺"
-            team.contains("Afghanistan", true) -> "🇦🇫"
-            team.contains("South Africa", true) -> "🇿🇦"
-            team.contains("West Indies", true) -> "🏏"
-            else -> "🏏"
-        }
-    }
-
-    private fun showMessage(message: String) {
-        val messageView = TextView(this).apply {
-            text = message
-            textSize = 14f
-            setTextColor(grey)
-            gravity = Gravity.CENTER
-            setPadding(12, 30, 12, 30)
-        }
-
-        content.addView(messageView)
-    }
-
-    private fun addSpace(height: Int) {
-        val space = View(this)
-        content.addView(
-            space,
-            LinearLayout.LayoutParams(1, height)
-        )
-    }
-
-    private fun addSpaceTo(
-        layout: LinearLayout,
-        height: Int
-    ) {
-        val space = View(this)
-        layout.addView(
-            space,
-            LinearLayout.LayoutParams(1, height)
-        )
-    }
-}
